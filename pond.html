@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A pond that plays itself</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#24465a}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:pointer}
+#ui{position:fixed;left:24px;right:24px;bottom:20px;display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-content:space-between;pointer-events:none;color:var(--ink,#f6efdf);font:17px/1.4 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif}
+#hint{margin:0;max-width:34em}
+#btns{display:flex;gap:8px;pointer-events:auto}
+button{font:inherit;color:inherit;background:none;border:1.5px solid currentColor;border-radius:3px;padding:7px 14px;min-height:44px;cursor:pointer}
+button:hover{background:rgba(255,255,255,.16)}
+button:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A pond. Drips make ripples, and lily pads ring when ripples reach them."></canvas>
+<div id="ui">
+  <p id="hint">Tap the water to start a drip. Drag the lily pads to change the tune.</p>
+  <div id="btns"><button id="season">Winter</button><button id="clear">Still the water</button></div>
+</div>
+<script>
+const cv=document.getElementById('c'),g=cv.getContext('2d'),$=id=>document.getElementById(id);
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
+// Each season has its own colours and its own five-note scale (semitones).
+const SEASONS=[
+ {n:'Winter',top:'#1d3a52',bot:'#7f9fa9',pad:'#2f5560',vein:'#54808a',fl:'#f4f1ea',core:'#d8a13a',line:'#f3f6f2',ink:'#fbf7ec',bit:'#ffffff',scale:[0,2,3,7,8],root:196},
+ {n:'Spring',top:'#3f7a72',bot:'#b5cda6',pad:'#2f6b4a',vein:'#5d9668',fl:'#f3b3bd',core:'#f6e08a',line:'#fdf8e8',ink:'#12302c',bit:'#f7c3cb',scale:[0,2,4,7,9],root:220},
+ {n:'Summer',top:'#0f2f3a',bot:'#1f6a5c',pad:'#17523a',vein:'#3a8458',fl:'#fbe7d0',core:'#e9573f',line:'#d9f0d2',ink:'#f5f3da',bit:'#f0f07a',scale:[0,2,5,7,9],root:196},
+ {n:'Autumn',top:'#4a2f3a',bot:'#b9744a',pad:'#5b5a2c',vein:'#8c8544',fl:'#f0c869',core:'#8c2f23',line:'#fbe9cf',ink:'#fff3df',bit:'#e0532f',scale:[0,3,5,7,10],root:174.6}];
+let si=0,W,H,S,T=0,last=0,ripples=[],drips=[],drag=null,pn=0;
+const PERIODS=[4.8,3.6,6,7.2];
+const pads=[[.2,.27,0],[.42,.18,3],[.68,.24,1],[.84,.48,5],[.62,.6,2],[.34,.62,4],[.13,.6,7],[.5,.4,6]]
+ .map(([x,y,k])=>({x,y,k,r:54-k*4,rot:x*17+y*9,glow:0}));
+const bits=Array.from({length:46},()=>({x:Math.random(),y:Math.random(),s:.5+Math.random(),p:Math.random()*6.3}));
+const koi=['#e2532f','#f3ead8'].map((c,i)=>({c,spot:i?'#d9482b':'#f7efe0',a:i*2,seg:Array.from({length:14},(_,j)=>({x:innerWidth*(.35+i*.4)-j*7,y:innerHeight*(.5+i*.2)}))}));
+
+function size(){const d=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0);S=Math.max(.55,Math.min(1.3,Math.min(W,H)/700));}
+addEventListener('resize',size);size();
+
+// ---------- sound ----------
+let ac,out;
+function wake(){
+ if(ac){if(ac.state==='suspended')ac.resume();return}
+ const A=window.AudioContext||window.webkitAudioContext;if(!A)return;
+ ac=new A();out=ac.createGain();out.gain.value=.5;
+ const comp=ac.createDynamicsCompressor(),d=ac.createDelay(1),f=ac.createGain(),lp=ac.createBiquadFilter();
+ d.delayTime.value=.37;f.gain.value=.42;lp.type='lowpass';lp.frequency.value=1900;
+ out.connect(comp);out.connect(d);d.connect(lp);lp.connect(f);f.connect(d);f.connect(comp);comp.connect(ac.destination);
+}
+function tone(freq,vol,dur,x,ratio){
+ if(!ac||ac.state!=='running')return;
+ const t=ac.currentTime,o=ac.createOscillator(),m=ac.createOscillator(),mg=ac.createGain(),v=ac.createGain(),p=ac.createStereoPanner();
+ o.frequency.value=freq;m.frequency.value=freq*ratio;
+ mg.gain.setValueAtTime(freq*1.3*vol*3,t);mg.gain.exponentialRampToValueAtTime(.01,t+dur*.4);
+ v.gain.setValueAtTime(0,t);v.gain.linearRampToValueAtTime(vol,t+.006);v.gain.exponentialRampToValueAtTime(.0001,t+dur);
+ p.pan.value=Math.max(-.8,Math.min(.8,x*1.6-.8));
+ m.connect(mg);mg.connect(o.frequency);o.connect(v);v.connect(p);p.connect(out);
+ o.start(t);m.start(t);o.stop(t+dur);m.stop(t+dur);
+}
+function plop(x){
+ if(!ac||ac.state!=='running')return;
+ const t=ac.currentTime,o=ac.createOscillator(),v=ac.createGain();
+ o.frequency.setValueAtTime(260,t);o.frequency.exponentialRampToValueAtTime(760,t+.07);
+ v.gain.setValueAtTime(.09,t);v.gain.exponentialRampToValueAtTime(.0001,t+.12);
+ o.connect(v);v.connect(out);o.start(t);o.stop(t+.13);
+}
+function ring(p,vol){
+ const s=SEASONS[si],st=s.scale[p.k%5]+12*Math.floor(p.k/5);
+ tone(s.root*2**(st/12),.05+.2*vol,2.6,p.x,3.01);p.glow=Math.max(p.glow,.4+vol*.6);
+}
+
+// ---------- pond ----------
+const R=()=>560*S;
+function drop(d){ripples.push({x:d.x,y:d.y,r:0,hit:new Set()});plop(d.x);d.next=T+d.per;d.pulse=1}
+function addDrip(x,y){
+ if(drips.length>=8)drips.shift();
+ const d={x,y,per:PERIODS[pn++%PERIODS.length],next:0,pulse:0};drips.push(d);drop(d);
+}
+const padAt=(x,y)=>pads.find(p=>Math.hypot(p.x*W-x,p.y*H-y)<Math.max(22,p.r*S));
+const dripAt=(x,y)=>drips.findIndex(d=>Math.hypot(d.x*W-x,d.y*H-y)<20);
+cv.addEventListener('pointerdown',e=>{
+ wake();const x=e.clientX,y=e.clientY,i=dripAt(x,y);
+ if(i>=0){drips.splice(i,1);return}
+ const p=padAt(x,y);
+ if(p){drag={p,dx:p.x*W-x,dy:p.y*H-y};cv.setPointerCapture(e.pointerId);ring(p,.5)}
+ else addDrip(x/W,y/H);
+});
+cv.addEventListener('pointermove',e=>{
+ if(drag){drag.p.x=Math.max(.03,Math.min(.97,(e.clientX+drag.dx)/W));drag.p.y=Math.max(.04,Math.min(.92,(e.clientY+drag.dy)/H))}
+ else cv.style.cursor=padAt(e.clientX,e.clientY)?'grab':'pointer';
+});
+addEventListener('pointerup',()=>drag=null);addEventListener('pointercancel',()=>drag=null);
+function setSeason(i){si=i%4;$('season').textContent=SEASONS[si].n;document.body.style.setProperty('--ink',SEASONS[si].ink)}
+$('season').onclick=()=>{wake();setSeason(si+1);pads.forEach(p=>p.glow=.6)};
+$('clear').onclick=()=>{wake();drips=[];ripples=[]};
+addEventListener('keydown',e=>{if(e.code==='Space'&&e.target.tagName!=='BUTTON'){e.preventDefault();wake();addDrip(.1+Math.random()*.8,.1+Math.random()*.7)}});
+
+function drawPad(p,s){
+ const x=p.x*W,y=p.y*H,r=p.r*S*(1+p.glow*.07);
+ g.save();g.translate(x,y);
+ g.fillStyle='rgba(0,20,30,.2)';g.beginPath();g.arc(4,7,r,0,7);g.fill();
+ g.rotate(p.rot+Math.sin(T*.5+p.rot)*.05);
+ g.fillStyle=s.pad;g.beginPath();g.moveTo(0,0);g.arc(0,0,r,.24,6.04);g.closePath();g.fill();
+ g.strokeStyle=s.vein;g.lineWidth=1.3;g.beginPath();
+ for(let i=1;i<9;i++){const a=.24+i*.645;g.moveTo(0,0);g.lineTo(Math.cos(a)*r*.86,Math.sin(a)*r*.86)}g.stroke();
+ const f=r*(.42+p.glow*.24);g.fillStyle=s.fl;g.strokeStyle=s.pad;g.lineWidth=1;
+ for(let i=0;i<8;i++){g.save();g.rotate(i*Math.PI/4);g.beginPath();g.moveTo(0,0);g.quadraticCurveTo(f*.6,-f*.42,f,0);g.quadraticCurveTo(f*.6,f*.42,0,0);g.fill();g.stroke();g.restore()}
+ g.fillStyle=s.core;g.beginPath();g.arc(0,0,f*.24,0,7);g.fill();g.restore();
+}
+function drawKoi(k,dt){
+ const h=k.seg[0],L=8*S;
+ if(!calm){
+  let tx=W/2+Math.cos(T*.13+k.a)*W*.36,ty=H/2+Math.sin(T*.19+k.a*2)*H*.34;
+  const near=ripples.length&&ripples[ripples.length-1];if(near&&near.r<260*S){tx=near.x*W;ty=near.y*H}
+  k.dir??=0;let da=Math.atan2(ty-h.y,tx-h.x)-k.dir;da=Math.atan2(Math.sin(da),Math.cos(da));
+  k.dir+=Math.max(-1,Math.min(1,da))*dt*1.1;const w=k.dir+Math.sin(T*4+k.a)*.22;
+  h.x+=Math.cos(w)*52*S*dt;h.y+=Math.sin(w)*52*S*dt;
+ }
+ for(let i=1;i<14;i++){const a=k.seg[i-1],b=k.seg[i],q=Math.atan2(b.y-a.y,b.x-a.x);b.x=a.x+Math.cos(q)*L;b.y=a.y+Math.sin(q)*L}
+ const wd=[7,10,12,13,13,12,11,9.5,8,6.5,5,4,3,2].map(v=>v*S);
+ const an=i=>Math.atan2(k.seg[i-1].y-k.seg[i].y,k.seg[i-1].x-k.seg[i].x);
+ g.globalAlpha=.88;g.fillStyle=k.c;
+ const a3=an(4),p3=k.seg[4];for(const sd of[-1,1]){g.beginPath();g.ellipse(p3.x+Math.cos(a3+sd*2)*17*S,p3.y+Math.sin(a3+sd*2)*17*S,11*S,4.5*S,a3+sd*2.4,0,7);g.fill()}
+ const e=k.seg[13],ae=an(13)+Math.PI;for(const sd of[-1,1]){g.beginPath();g.ellipse(e.x+Math.cos(ae+sd*.35)*11*S,e.y+Math.sin(ae+sd*.35)*11*S,13*S,4*S,ae+sd*.35,0,7);g.fill()}
+ g.beginPath();k.seg.forEach((p,i)=>{const a=an(Math.max(1,i))+Math.PI/2;g.lineTo(p.x+Math.cos(a)*wd[i],p.y+Math.sin(a)*wd[i])});
+ for(let i=13;i>=0;i--){const p=k.seg[i],a=an(Math.max(1,i))-Math.PI/2;g.lineTo(p.x+Math.cos(a)*wd[i],p.y+Math.sin(a)*wd[i])}
+ g.closePath();g.fill();g.beginPath();g.arc(h.x,h.y,wd[0],0,7);g.fill();
+ g.fillStyle=k.spot;for(const[i,r]of[[2,6],[6,7],[9,4]]){g.beginPath();g.arc(k.seg[i].x,k.seg[i].y,r*S,0,7);g.fill()}
+ g.globalAlpha=1;
+}
+function frame(ms){
+ const dt=Math.min(.05,(ms-last)/1000||0);last=ms;T+=dt;const s=SEASONS[si];
+ const bg=g.createLinearGradient(0,0,0,H);bg.addColorStop(0,s.top);bg.addColorStop(1,s.bot);g.fillStyle=bg;g.fillRect(0,0,W,H);
+ koi.forEach(k=>drawKoi(k,dt));
+ for(const d of drips)if(T>=d.next)drop(d);
+ for(const r of ripples){
+  r.r+=165*S*dt;const life=1-r.r/R(),x=r.x*W,y=r.y*H;if(life<=0)continue;
+  for(const p of pads)if(!r.hit.has(p)&&r.r>=Math.hypot(p.x*W-x,p.y*H-y)){r.hit.add(p);ring(p,life)}
+  g.strokeStyle=s.line;
+  for(let i=0;i<3;i++){const q=r.r-i*13*S;if(q>0){g.globalAlpha=life*(.8-i*.25);g.lineWidth=2.4-i*.7;g.beginPath();g.arc(x,y,q,0,7);g.stroke()}}
+  g.globalAlpha=1;
+ }
+ ripples=ripples.filter(r=>r.r<R());
+ for(const p of pads){p.glow*=Math.exp(-dt*2.2);drawPad(p,s)}
+ for(const d of drips){d.pulse*=Math.exp(-dt*3);g.fillStyle=s.line;g.beginPath();g.arc(d.x*W,d.y*H,4+d.pulse*6,0,7);g.fill()}
+ g.fillStyle=s.bit;
+ for(const b of bits){
+  if(!calm){b.y+=dt*.018*b.s*(si===2?-.5:1);b.x+=Math.sin(T*.6+b.p)*dt*.012;b.y=(b.y+1)%1;b.x=(b.x+1)%1}
+  g.globalAlpha=si===2?.15+.75*Math.max(0,Math.sin(T*1.4+b.p)):.75;
+  g.beginPath();if(si===0||si===2)g.arc(b.x*W,b.y*H,b.s*2.2,0,7);else g.ellipse(b.x*W,b.y*H,b.s*5.5,b.s*2.6,b.p+T*.4*b.s,0,7);g.fill();
+ }
+ g.globalAlpha=1;requestAnimationFrame(frame);
+}
+setSeason(0);addDrip(.52,.76);requestAnimationFrame(frame);
+</script>
+</body>
+</html>
